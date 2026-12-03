@@ -10,6 +10,7 @@ import stat as st
 import struct
 import subprocess
 import threading
+import time
 from collections.abc import Callable, Iterable
 from pathlib import Path, PurePosixPath
 from typing import Protocol
@@ -18,6 +19,7 @@ from .base import Permissions, Volume
 from .local import LocalPlatform
 
 LSBLK_TIMEOUT = 3.0  # seconds
+LSBLK_CACHE_TTL = 30.0  # seconds; fallback refresh if labels change without mount/partition edits
 USAGE_TIMEOUT = 2.0  # network mounts can hang statvfs
 LSBLK_COLUMNS = "NAME,PATH,MOUNTPOINT,LABEL,UUID,MODEL,TYPE,TRAN,RM,HOTPLUG,RO,FSTYPE,SIZE"
 MOUNT_TIMEOUT = 30.0  # udisks may check the filesystem first
@@ -306,7 +308,42 @@ def _statx_btime(path: Path) -> int | None:
     return sec or None
 
 
+def _lsblk_fingerprint() -> tuple[bytes, bytes] | None:
+    """Fast procfs snapshot of block devices and mounts; None if procfs is unavailable."""
+    try:
+        return (
+            Path("/proc/partitions").read_bytes(),
+            Path("/proc/self/mountinfo").read_bytes(),
+        )
+    except OSError:
+        return None
+
+
 class LinuxPlatform(LocalPlatform):
+    def __init__(self) -> None:
+        self._lsblk_lock = threading.Lock()
+        self._lsblk_cache: tuple[tuple[bytes, bytes], float, str, dict[str, dict]] | None = None
+
+    def _lsblk_data(self) -> tuple[str, dict[str, dict]]:
+        """Return (raw_json, parsed_devices), reusing cached lsblk output while procfs matches."""
+        fp = _lsblk_fingerprint()
+        now = time.monotonic()
+        with self._lsblk_lock:
+            cached = self._lsblk_cache
+            if (
+                cached is not None
+                and fp is not None
+                and cached[0] == fp
+                and now - cached[1] < LSBLK_CACHE_TTL
+            ):
+                return cached[2], cached[3]
+        text = _run_lsblk()
+        parsed = parse_lsblk(text)
+        if text and fp is not None:
+            with self._lsblk_lock:
+                self._lsblk_cache = (fp, now, text, parsed)
+        return text, parsed
+
     def list_volumes(self) -> list[Volume]:
         import psutil  # lazy: not needed for scans
 
@@ -314,17 +351,19 @@ class LinuxPlatform(LocalPlatform):
             parts = psutil.disk_partitions(all=True)
         except OSError:
             return []
-        return build_volumes(parts, parse_lsblk(_run_lsblk()), _usage)
+        _, devices = self._lsblk_data()
+        return build_volumes(parts, devices, _usage)
 
     def list_unmounted(self) -> list[Volume]:
-        return unmounted_from_lsblk(_run_lsblk())
+        text, _ = self._lsblk_data()
+        return unmounted_from_lsblk(text)
 
     def list_all_volumes(self) -> list[Volume]:
         import psutil
 
-        text = _run_lsblk()  # once per poll: the watcher calls this every few seconds
+        text, devices = self._lsblk_data()  # once per poll: watcher runs every few seconds
         try:
-            mounted = build_volumes(psutil.disk_partitions(all=True), parse_lsblk(text), _usage)
+            mounted = build_volumes(psutil.disk_partitions(all=True), devices, _usage)
         except OSError:
             mounted = []
         taken = {v.device_name for v in mounted} | {v.id for v in mounted}
@@ -350,6 +389,8 @@ class LinuxPlatform(LocalPlatform):
         if mount is None:
             msg = (r.stderr or r.stdout).strip().splitlines()
             raise OSError(errno.EIO, msg[-1] if msg else "The drive could not be mounted.")
+        with self._lsblk_lock:
+            self._lsblk_cache = None
         return mount
 
     def owner_and_perms(self, path: Path) -> Permissions:

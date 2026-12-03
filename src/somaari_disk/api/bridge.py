@@ -191,6 +191,12 @@ class Api:
         self._read_only = False  # the scanned location's drive is mounted read-only
         self._scanned_at: int | None = None  # UTC time of the scan shown (cached or new)
         self._store = ScanStore(cache_dir) if cache_dir is not None else None
+        self._save_seq = 0
+        self._save_pending = False
+        self._warn_result: ScanResult | None = None
+        self._warn_seen = 0
+        self._problems_cache: dict[tuple[str, ...], str] = {}
+        self._other_fs_cache: list[tuple[str, ...]] = []
         self._watcher = VolumeWatcher(platform, self._on_volumes, volume_interval)
 
     # ---- events -------------------------------------------------------------
@@ -260,12 +266,14 @@ class Api:
             raise ApiError("mount_failed", f"{target.label} was mounted but can't be read.")
         return {"ok": True, "volume": volume_dict(vol)}
 
-    def _resolve(self, location: str) -> Path:
+    def _resolve_with_volume(self, location: str) -> tuple[Path, Volume | None]:
+        """Resolve location to (root_path, volume) with a single list_volumes() probe."""
+        vols = self._platform.list_volumes()
         if location == HOME_ID and self._home is not None:
-            return self._home
-        for v in self._platform.list_volumes():
+            return self._home, _volume_for(self._home, vols)
+        for v in vols:
             if v.id == location:
-                return v.mount_point
+                return v.mount_point, v
         raise ApiError("unknown_location", "That drive is no longer connected.")
 
     # ---- scanning -----------------------------------------------------------
@@ -274,8 +282,7 @@ class Api:
     def scan(self, location: str, use_cache: bool = False) -> dict:
         """Start scanning a location (volume id or "home"); cancels any running scan.
         use_cache=True shows the last saved scan of that location instead, if there is one."""
-        root = self._resolve(location)
-        vol = _volume_for(root, self._platform.list_volumes())  # once per scan, not per click
+        root, vol = self._resolve_with_volume(location)  # once per scan, not per click
         with self._lock:
             if self._scanner is not None:
                 self._scanner.cancel()
@@ -419,11 +426,12 @@ class Api:
         return crumbs
 
     @staticmethod
-    def _node_dict(node: Node, by: str = "size") -> dict:
+    def _node_dict(node: Node, by: str = "size", segs: tuple[str, ...] | None = None) -> dict:
         parent = node.parent
+        resolved = path_segments(node) if segs is None else segs
         return {
             "name": node.name,
-            "segments": list(path_segments(node)),
+            "segments": list(resolved),
             "is_dir": node.is_dir,
             "size": node.size,
             "size_on_disk": node.size_on_disk,
@@ -432,15 +440,38 @@ class Api:
             "share_parent": _share(getattr(node, by), getattr(parent, by)) if parent else 1.0,
         }
 
-    @staticmethod
-    def _problems(result: ScanResult) -> dict[tuple[str, ...], str]:
-        """Segments -> why that item could not be read fully (see PROBLEMS)."""
-        # list() copies first: a running scan may append warnings meanwhile
-        return {w.path: PROBLEMS[w.kind] for w in list(result.warnings) if w.kind in PROBLEMS}
+    def _sync_warnings(self, result: ScanResult) -> None:
+        """Incrementally index scan warnings (append-only) for O(1) lookups."""
+        if self._warn_result is not result:
+            self._warn_result = result
+            self._warn_seen = 0
+            self._problems_cache = {}
+            self._other_fs_cache = []
+        warnings = result.warnings
+        n = len(warnings)
+        if self._warn_seen < n:
+            for w in warnings[self._warn_seen : n]:
+                if w.kind in PROBLEMS:
+                    self._problems_cache[w.path] = PROBLEMS[w.kind]
+                if w.kind == "other_filesystem":
+                    self._other_fs_cache.append(w.path)
+            self._warn_seen = n
 
-    def _flagged(self, node: Node, by: str, problems: dict[tuple[str, ...], str]) -> dict:
-        d = self._node_dict(node, by)
-        d["problem"] = problems.get(tuple(d["segments"]))
+    def _problems(self, result: ScanResult) -> dict[tuple[str, ...], str]:
+        """Segments -> why that item could not be read fully (see PROBLEMS)."""
+        self._sync_warnings(result)
+        return self._problems_cache
+
+    def _flagged(
+        self,
+        node: Node,
+        by: str,
+        problems: dict[tuple[str, ...], str],
+        segs: tuple[str, ...] | None = None,
+    ) -> dict:
+        resolved = path_segments(node) if segs is None else segs
+        d = self._node_dict(node, by, resolved)
+        d["problem"] = problems.get(resolved) if problems else None
         return d
 
     @_guard
@@ -458,31 +489,38 @@ class Api:
                 raise ApiError("not_a_folder", "This item is a file, not a folder.")
             top, rest = sorted_children(node, limit, sort, by)
             problems = self._problems(result)
+            parent_segs = path_segments(node)
             return {
                 "ok": True,
                 "partial": result is not self._result,
-                "node": self._flagged(node, by, problems),
-                "breadcrumb": self._breadcrumb(result, path_segments(node)),
+                "node": self._flagged(node, by, problems, parent_segs),
+                "breadcrumb": self._breadcrumb(result, parent_segs),
                 "is_root": node.parent is None,
-                "children": [self._flagged(c, by, problems) for c in top],
+                "children": [self._flagged(c, by, problems, (*parent_segs, c.name)) for c in top],
                 "rest": None
                 if rest is None
                 else {"count": rest.count, "size": rest.size, "size_on_disk": rest.size_on_disk},
             }
 
     @_guard
-    def get_details(self, segments: list[str]) -> dict:
+    def get_details(self, segments: list[str], include_fs_meta: bool = True) -> dict:
         """Everything the detail panel shows for one item."""
         with self._lock:
             result, node = self._need_node(segments, live=True)
-            details = self._flagged(node, "size", self._problems(result))
-            path = result.root_path.joinpath(*details["segments"])
+            node_segs = path_segments(node)
+            details = self._flagged(node, "size", self._problems(result), node_segs)
+            path = result.root_path.joinpath(*node_segs)
             details["share_root"] = _share(node.size, result.root.size)
             details["read_only_drive"] = self._read_only
-            details["trash_blocked"] = self._trash_blocked(result, node)
+            details["trash_blocked"] = self._trash_blocked(result, node, node_segs)
         details["ok"] = True
         details["path"] = str(path)
         details["extension"] = "" if node.is_dir else path.suffix.lstrip(".").lower()
+        if not include_fs_meta:
+            details.update(
+                hidden=False, owner=None, group=None, mode=None, read_only=None, created=None
+            )
+            return details
         details["hidden"] = self._platform.is_hidden(path)
         try:
             perms = self._platform.owner_and_perms(path)
@@ -497,7 +535,9 @@ class Api:
             details["created"] = None
         return details
 
-    def _trash_blocked(self, result: ScanResult, node: Node) -> str | None:
+    def _trash_blocked(
+        self, result: ScanResult, node: Node, segs: tuple[str, ...] | None = None
+    ) -> str | None:
         """Why Move to Trash is unavailable for node, in plain words; None if it is allowed."""
         if node.parent is None:
             return "The scanned folder itself can't be moved to the Trash."
@@ -505,18 +545,18 @@ class Api:
             return "Wait for the scan to finish before moving items to the Trash."
         if self._read_only:
             return READ_ONLY_MSG
-        if node.is_dir and self._holds_other_drive(result, path_segments(node)):
+        if node.is_dir and self._holds_other_drive(
+            result, path_segments(node) if segs is None else segs
+        ):
             return HOLDS_DRIVE_MSG
         return None
 
-    @staticmethod
-    def _holds_other_drive(result: ScanResult, segments: tuple[str, ...]) -> bool:
+    def _holds_other_drive(self, result: ScanResult, segments: tuple[str, ...]) -> bool:
         """True if the folder is, or contains, another drive's mount point (emptying the
         Trash would then wipe that drive)."""
+        self._sync_warnings(result)
         n = len(segments)
-        return any(
-            w.kind == "other_filesystem" and w.path[:n] == segments for w in list(result.warnings)
-        )
+        return any(w_path[:n] == segments for w_path in self._other_fs_cache)
 
     @_guard
     def get_usage(self, location: str | None = None) -> dict:
@@ -527,8 +567,7 @@ class Api:
             location = self._location
         if location is None:
             raise ApiError("no_scan", "Nothing has been scanned yet.")
-        root = self._resolve(location)
-        vol = _volume_for(root, self._platform.list_volumes())
+        root, vol = self._resolve_with_volume(location)
         if vol is None:
             raise ApiError("unknown_location", "Can't find the drive for this location.")
         with self._lock:
@@ -599,13 +638,32 @@ class Api:
             }
 
     def _save_later(self) -> None:
-        """Re-save the shown scan after a change (trash), off the calling thread."""
-        location, result, scanned_at = self._location, self._result, self._scanned_at
-        if self._store is None or location is None or result is None or scanned_at is None:
+        """Re-save the shown scan after a change (trash), coalescing rapid mutations."""
+        self._save_seq += 1
+        if (
+            self._save_pending
+            or self._store is None
+            or self._location is None
+            or self._result is None
+            or self._scanned_at is None
+        ):
             return
-        threading.Thread(
-            target=self._save, args=(location, result, scanned_at), daemon=True, name="cache"
-        ).start()
+        self._save_pending = True
+        threading.Thread(target=self._flush_saves, daemon=True, name="cache").start()
+
+    def _flush_saves(self) -> None:
+        while True:
+            with self._lock:
+                seq = self._save_seq
+                location, result, scanned_at = self._location, self._result, self._scanned_at
+                if self._store is None or location is None or result is None or scanned_at is None:
+                    self._save_pending = False
+                    return
+            self._save(location, result, scanned_at)
+            with self._lock:
+                if self._save_seq == seq:
+                    self._save_pending = False
+                    return
 
     # ---- preferences --------------------------------------------------------
 

@@ -46,7 +46,7 @@ Below is the manual checklist for real hardware. Run from the Pi desktop, or ove
 ## Weekly / before a release
 
 - `.venv/bin/python -m somaari_disk bench`: a generated 1M-file tree.
-  - Pi 5 reference: scan about 9 s, peak about 530 MiB, saved scan about 14 MiB, load about 6 s.
+  - Pi 5 reference: scan about 8 s, saved scan about 14.4 MiB (save ~2.5 s, load ~5 s), loaded RSS about 320 MiB.
   - Investigate a jump of more than 25%.
 - Big real volume: scan the largest drive you have. Watch `ps -o rss= -p <pid>` and note
   files / time / RSS in docs/DECISIONS.md if they differ much from the bench.

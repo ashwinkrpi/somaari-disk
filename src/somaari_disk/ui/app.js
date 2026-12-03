@@ -81,11 +81,17 @@ const ICONS = {
 };
 
 const iconTemplate = document.createElement("template");
+const iconCache = new Map();
 
 // The HTML parser puts <svg> in the SVG namespace; ICONS are constants, never user data.
 function icon(name) {
-  iconTemplate.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${ICONS[name]}"/></svg>`;
-  return iconTemplate.content.firstElementChild;
+  let svg = iconCache.get(name);
+  if (!svg) {
+    iconTemplate.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${ICONS[name]}"/></svg>`;
+    svg = iconTemplate.content.firstElementChild;
+    iconCache.set(name, svg);
+  }
+  return svg.cloneNode(true);
 }
 
 function el(tag, cls, text) {
@@ -264,6 +270,16 @@ function setSelection(selection, focus, anchor = focus) {
   state.anchor = anchor;
 }
 
+let rowMap = new Map(); // name -> button.row in the rendered list
+let rowList = [];
+let currentTabbable = null;
+let renderedFolderKey = null;
+
+function rowAriaLabel(c, flag) {
+  const kind = c.is_dir ? "folder" : "file";
+  return `${c.name}, ${kind}, ${formatSize(c.size)}, ${formatPercent(c.share_parent)}${flag ? `, ${flag}` : ""}`;
+}
+
 function makeRow(c) {
   const b = el("button", "row");
   b.type = "button";
@@ -272,23 +288,65 @@ function makeRow(c) {
   b.setAttribute("aria-pressed", String(state.selection.has(c.name)));
   const kind = c.is_dir ? "folder" : "file";
   const flag = c.problem ? PROBLEM_TAGS[c.problem] : "";
-  b.setAttribute(
-    "aria-label",
-    `${c.name}, ${kind}, ${formatSize(c.size)}, ${formatPercent(c.share_parent)}${flag ? `, ${flag}` : ""}`,
-  );
+  b.setAttribute("aria-label", rowAriaLabel(c, flag));
   const name = el("span", "row-name");
-  name.append(icon(kind), el("span", "row-text", c.name));
-  if (flag) name.append(el("span", "row-flag", flag));
+  const textEl = el("span", "row-text", c.name);
+  name.append(icon(kind), textEl);
+  let flagEl = null;
+  if (flag) {
+    flagEl = el("span", "row-flag", flag);
+    name.append(flagEl);
+  }
   const bar = el("span", "row-bar");
   const fill = el("span", "row-fill");
   fill.style.width = `${Math.min(100, c.share_parent * 100)}%`;
   bar.append(fill);
-  b.append(name, bar, el("span", "row-size", formatSize(c.size)), el("span", "row-pct", formatPercent(c.share_parent)));
+  const sizeEl = el("span", "row-size", formatSize(c.size));
+  const pctEl = el("span", "row-pct", formatPercent(c.share_parent));
+  b.append(name, bar, sizeEl, pctEl);
+  b._item = c;
+  b._refs = { name, flagEl, fill, sizeEl, pctEl, sizeText: sizeEl.textContent, pctText: pctEl.textContent, width: fill.style.width, flag };
   b.addEventListener("click", (e) => select(c.name, { ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey }));
-  if (c.is_dir) b.addEventListener("dblclick", () => openFolder(c.segments, null, true));
+  if (c.is_dir) b.addEventListener("dblclick", () => openFolder(b._item.segments, null, true));
   const li = el("li");
   li.append(b);
   return li;
+}
+
+function updateRow(b, c) {
+  b._item = c;
+  const r = b._refs;
+  const pressed = String(state.selection.has(c.name));
+  if (b.getAttribute("aria-pressed") !== pressed) b.setAttribute("aria-pressed", pressed);
+  const flag = c.problem ? PROBLEM_TAGS[c.problem] : "";
+  const width = `${Math.min(100, c.share_parent * 100)}%`;
+  const sizeText = formatSize(c.size);
+  const pctText = formatPercent(c.share_parent);
+  if (r.width !== width) {
+    r.fill.style.width = width;
+    r.width = width;
+  }
+  if (r.sizeText !== sizeText) {
+    r.sizeEl.textContent = sizeText;
+    r.sizeText = sizeText;
+  }
+  if (r.pctText !== pctText) {
+    r.pctEl.textContent = pctText;
+    r.pctText = pctText;
+  }
+  if (r.flag !== flag) {
+    if (flag && !r.flagEl) {
+      r.flagEl = el("span", "row-flag", flag);
+      r.name.append(r.flagEl);
+    } else if (flag && r.flagEl) {
+      r.flagEl.textContent = flag;
+    } else if (!flag && r.flagEl) {
+      r.flagEl.remove();
+      r.flagEl = null;
+    }
+    r.flag = flag;
+  }
+  b.setAttribute("aria-label", rowAriaLabel(c, flag));
 }
 
 function makeRestRow(rest, parentSize) {
@@ -307,14 +365,15 @@ function makeRestRow(rest, parentSize) {
 }
 
 function rowButtons() {
-  return [...$("rows").querySelectorAll("button.row")];
+  return rowList;
 }
 
 // Roving tabindex: one row is in the tab order (the selected one, else the first).
 function tabbableRow() {
-  const btns = rowButtons();
-  const target = btns.find((b) => b.dataset.name === state.selected) || btns[0];
-  for (const b of btns) b.tabIndex = b === target ? 0 : -1;
+  const target = (state.selected !== null && rowMap.get(state.selected)) || rowList[0] || null;
+  if (currentTabbable && currentTabbable !== target) currentTabbable.tabIndex = -1;
+  if (target && target.tabIndex !== 0) target.tabIndex = 0;
+  currentTabbable = target;
   return target;
 }
 
@@ -322,12 +381,39 @@ function renderRows(focus) {
   const f = state.folder;
   const rows = $("rows");
   const hadFocus = rows.contains(document.activeElement);
-  const items = f ? f.children.map(makeRow) : [];
-  if (f && f.rest) items.push(makeRestRow(f.rest, f.node.size));
-  rows.replaceChildren(...items);
+  const folderKey = f ? f.node.segments.join("\u0000") : null;
+  const sameFolder = folderKey !== null && folderKey === renderedFolderKey;
+  const nextMap = new Map();
+  const nextList = [];
+  const items = [];
+  if (f) {
+    for (const c of f.children) {
+      const prevBtn = sameFolder ? rowMap.get(c.name) : null;
+      let li;
+      let btn;
+      if (prevBtn && prevBtn._item.is_dir === c.is_dir) {
+        updateRow(prevBtn, c);
+        btn = prevBtn;
+        li = prevBtn.parentElement;
+      } else {
+        li = makeRow(c);
+        btn = li.firstElementChild;
+      }
+      nextMap.set(c.name, btn);
+      nextList.push(btn);
+      items.push(li);
+    }
+    if (f.rest) items.push(makeRestRow(f.rest, f.node.size));
+  }
+  rowMap = nextMap;
+  rowList = nextList;
+  renderedFolderKey = folderKey;
+  const sameDom =
+    items.length === rows.children.length && items.every((li, idx) => li === rows.children[idx]);
+  if (!sameDom) rows.replaceChildren(...items);
   rows.hidden = items.length === 0;
   const row = tabbableRow();
-  if (row && (focus || hadFocus)) row.focus();
+  if (row && (focus || hadFocus) && document.activeElement !== row) row.focus();
 }
 
 function noticeFor() {
@@ -574,7 +660,7 @@ async function renderSide() {
   const item = picked[0] || f.node;
   const wantKids = item.is_dir && !item.problem;
   const [details, kids] = await Promise.all([
-    call("get_details", item.segments),
+    call("get_details", item.segments, !item.is_dir),
     wantKids ? call("get_children", item.segments, "size", 10) : null,
   ]);
   if (seq !== state.sideSeq) return;
@@ -726,7 +812,8 @@ async function openFolder(segments, selectName = null, focus = false) {
     return;
   }
   const key = (segs) => segs.join("\u0000");
-  const moved = !state.folder || key(res.node.segments) !== key(state.folder.node.segments);
+  const prevFolder = state.folder;
+  const moved = !prevFolder || key(res.node.segments) !== key(prevFolder.node.segments);
   state.folder = res;
   state.path = res.node.segments;
   state.error = null;
@@ -738,9 +825,25 @@ async function openFolder(segments, selectName = null, focus = false) {
     state.selection = pruneSelection(rowNames(), state.selection); // rows can vanish on refresh
   }
   renderTop();
-  renderBreadcrumb();
+  if (moved) renderBreadcrumb();
   renderList(focus);
-  renderSide();
+  const sideTarget = !moved && state.selection.size <= 1 ? (childByName(state.selected) || res.node) : null;
+  const prevTarget =
+    !moved && sideTarget
+      ? (sideTarget === res.node
+          ? prevFolder.node
+          : prevFolder.children.find((c) => c.name === sideTarget.name))
+      : null;
+  const sideUnchanged =
+    !moved &&
+    !state.sideError &&
+    state.selection.size <= 1 &&
+    prevFolder.partial === res.partial &&
+    prevTarget &&
+    prevTarget.size === sideTarget.size &&
+    prevTarget.child_count === sideTarget.child_count &&
+    prevTarget.problem === sideTarget.problem;
+  if (!sideUnchanged) renderSide();
 }
 
 // mods: { ctrl, shift } from the click or key, like a desktop file manager.
@@ -750,8 +853,9 @@ function select(name, mods = {}) {
 }
 
 function applySelection(selection, focus, anchor) {
+  const prevSelection = state.selection;
   const same =
-    focus === state.selected && selection.size === state.selection.size && [...selection].every((n) => state.selection.has(n));
+    focus === state.selected && selection.size === prevSelection.size && [...selection].every((n) => prevSelection.has(n));
   setSelection(selection, focus, anchor);
   if (same) return;
   state.sideError = null;
@@ -759,7 +863,18 @@ function applySelection(selection, focus, anchor) {
     state.flash = null;
     renderNotice();
   }
-  for (const b of rowButtons()) b.setAttribute("aria-pressed", String(selection.has(b.dataset.name)));
+  for (const name of prevSelection) {
+    if (!selection.has(name)) {
+      const b = rowMap.get(name);
+      if (b) b.setAttribute("aria-pressed", "false");
+    }
+  }
+  for (const name of selection) {
+    if (!prevSelection.has(name)) {
+      const b = rowMap.get(name);
+      if (b) b.setAttribute("aria-pressed", "true");
+    }
+  }
   tabbableRow();
   renderSide();
 }
@@ -937,7 +1052,7 @@ async function copyAbout() {
 
 // After a move the totals update in place (no rescan); the next row gets the selection.
 async function trashItem(item) {
-  const d = await call("get_details", item.segments);
+  const d = await call("get_details", item.segments, false);
   if (!d.ok || d.trash_blocked) {
     state.sideError = d.ok ? d.trash_blocked : d.error.message; // read-only drive, scan running
     renderSide();
@@ -968,7 +1083,7 @@ async function trashItems(items) {
     if (items.length) await trashItem(items[0]);
     return;
   }
-  const checks = await Promise.all(items.map((c) => call("get_details", c.segments)));
+  const checks = await Promise.all(items.map((c) => call("get_details", c.segments, false)));
   const at = checks.findIndex((d) => d.ok && d.trash_blocked);
   if (at >= 0) {
     // read-only drive, scan running (same for all), or one folder holding another drive
@@ -1160,10 +1275,11 @@ function bindControls() {
 }
 
 async function start() {
-  const prefs = await call("get_prefs");
-  if (prefs.ok) state.theme = prefs.theme;
-  applyTheme();
-  await loadVolumes();
+  const prefsPromise = call("get_prefs").then((prefs) => {
+    if (prefs.ok) state.theme = prefs.theme;
+    applyTheme();
+  });
+  await Promise.all([prefsPromise, loadVolumes()]);
   call("set_visible", !document.hidden);
   render();
   startScan(defaultLocation(), true);

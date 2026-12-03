@@ -68,7 +68,7 @@ One Python process and one window: no server, no database, no Node, no build ste
 - 🗑️ **Move to Trash, never delete**: one file, a folder, or many at once, with one confirmation.
   Totals update without a rescan.
 - ⚡ **Fast and frugal**: scans run in the background, fill the list as they go, can be stopped,
-  and skip folders they can't read. A generated million-file tree scans in about 9 seconds on a
+  and skip folders they can't read. A generated million-file tree scans in about 8 seconds on a
   Raspberry Pi 5.
 - 💾 **Opens instantly**: the last scan of each location is saved, even for a drive you unplug
   and plug back in. Rescan when you want fresh numbers.

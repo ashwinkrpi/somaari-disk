@@ -14,6 +14,7 @@ import os
 import stat as st
 import subprocess
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple, TypeVar
@@ -361,8 +362,11 @@ def message_box(title: str, text: str) -> None:
 
 
 class WindowsPlatform(LocalPlatform):
+    _RO_CACHE_TTL = 5.0  # seconds
+
     def __init__(self) -> None:
         self._clusters: dict[str, int] = {}  # drive anchor -> cluster size
+        self._ro_volumes: dict[str, tuple[float, bool]] = {}  # anchor -> (expires_at, is_ro)
 
     def _cluster(self, path: Path) -> int:
         anchor = path.anchor.upper()
@@ -432,14 +436,24 @@ class WindowsPlatform(LocalPlatform):
                 log.warning("volume query failed: %s", type(e).__name__)
         return volumes
 
+    def _is_volume_read_only(self, anchor: str) -> bool:
+        key = anchor.upper()
+        now = time.monotonic()
+        cached = self._ro_volumes.get(key)
+        if cached is not None and now < cached[0]:
+            return cached[1]
+        vol = _timed(lambda: _query_volume(anchor, DRIVE_UNKNOWN), QUERY_TIMEOUT)
+        ro = bool(vol and vol.flags & FILE_READ_ONLY_VOLUME)
+        self._ro_volumes[key] = (now + self._RO_CACHE_TTL, ro)
+        return ro
+
     def owner_and_perms(self, path: Path) -> Permissions:
         full = long_path(path)
         s = os.lstat(full)  # raises if gone
         attrs = getattr(s, "st_file_attributes", 0)
         read_only = bool(attrs & A_READONLY)
         if not read_only and path.anchor:
-            vol = _timed(lambda: _query_volume(path.anchor, DRIVE_UNKNOWN), QUERY_TIMEOUT)
-            read_only = bool(vol and vol.flags & FILE_READ_ONLY_VOLUME)
+            read_only = self._is_volume_read_only(path.anchor)
         return Permissions(_owner(full), "", attr_text(attrs), read_only)
 
     def is_hidden(self, path: Path) -> bool:

@@ -94,13 +94,13 @@ Format: `- [date] decision - reason`
 - [2026-10-08] Dependabot (`.github/dependabot.yml`): pip + github-actions, monthly - keeps deps and pinned actions current without noise; PRs still need CI green and a license check (THIRD-PARTY-NOTICES).
 - [2026-10-16] Dependabot version updates removed (`.github/dependabot.yml` deleted) - personal project that takes no pull requests; pip deps are open `>=` ranges with no lock file, so only GitHub Actions bumps ever came through; update actions by hand when GitHub warns. Dependabot security alerts (repo setting) stay on.
 - [2026-10-19] Unmounted removable partitions (lsblk: fstype set, no mount point, rm/hotplug/usb) are offered as locations and mounted on pick with `udisksctl mount --no-user-interaction` - same per-user, polkit-backed mount the file manager does; no sudo. Mounting changes OS state, not files, so "read-only on the filesystem" still holds. Internal disks are not offered (would need admin auth). Platform.list_all_volumes lets Linux run lsblk once per watcher poll. Windows: drives are always mounted, base mount() raises ENOTSUP. The .deb Recommends udisks2; without it picking one says udisksctl is not installed.
+- [2026-12-03] Performance pass (`docs/PERFORMANCE.md`): scanner uses `queue.SimpleQueue` persistent worker threads instead of `ThreadPoolExecutor` + `wait(FIRST_COMPLETED)`, `cache.dump` uses `encode_basestring_ascii` + batched writes and `cache.load` reuses `JSONDecoder().raw_decode` + chunked `readlines` (1M bench on Pi 5: scan 7.9 s, save 2.5 s, load 4.9 s, 320 MiB loaded RSS), name dedup dicts are capped at 50k entries, `top_children` uses `heapq.nlargest`, `Api` caches warnings incrementally, coalesces trash re-saves, deduplicates `list_volumes()` calls and skips OS metadata for folders/trash pre-checks (`include_fs_meta=False`), `LinuxPlatform` caches `lsblk` per `/proc/partitions` + `/proc/self/mountinfo` snapshot (30 s TTL), and `ui/app.js` caches SVG icons, patches rows in place, updates selection/tabindex in $O(1)$ and overlaps startup IPC.
 
 ## Deferred
 - lsblk mount-point matching for LVM/LUKS mappers - needs that hardware; UUID ids done in Stage 6.
 - Memory check on a large real volume (bench covers a generated 1M tree) - manual, see TESTING.md.
 - Undo / restore from Trash inside the app - not planned; the OS Trash restores.
 - Sort control and size-on-disk toggle for the list (api supports both) - not in Stage 4 boards; add if wanted.
-- Cache the problems map per scan instead of rebuilding from warnings on each get_children - only if a real many-warning scan proves slow.
 - Array-packed tree (sizes/mtimes in array.array) to cut ~85 B/node - only if real volumes exceed the memory budget.
 - Saved-scan staleness hint (e.g. drive free space changed since the scan) - not in plan.
 - Window min size 1024x600 set; visual check vs boards at 1280x800 / 1024x600 needs a human (Stage 4 screens).

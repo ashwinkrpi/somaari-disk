@@ -127,6 +127,7 @@ def test_cache_shares_repeated_names():
         '{"format": 1, "root_path": [], "warnings": []}\n[0, "r", 1, 0, 0, 0]\n'
         '[3, "deep", 0, 0, 0, 0]\n"end"\n',  # skips a level
         '{"format": 1, "root_path": [], "warnings": []}\n[0, "r", 1]\n"end"\n',
+        '{"format": 1, "root_path": [], "warnings": []} trailing\n"end"\n',
     ],
 )
 def test_cache_load_rejects_broken_input(text):
@@ -595,25 +596,18 @@ def test_unplug_root_vanishes_before_listing():
 
 
 def test_scanner_bounds_folders_in_flight(monkeypatch):
-    stats = {"now": 0, "max": 0}
-    lock = threading.Lock()
-    real_pool = scanner_mod.ThreadPoolExecutor
+    import queue
 
-    class CountingPool(real_pool):
-        def submit(self, fn, *args):
-            with lock:
-                stats["now"] += 1
-                stats["max"] = max(stats["max"], stats["now"])
-            fut = super().submit(fn, *args)
+    stats = {"max": 0}
+    real_queue = queue.SimpleQueue
 
-            def done(_):
-                with lock:
-                    stats["now"] -= 1
+    class CountingQueue(real_queue):
+        def put(self, item, block=True, timeout=None):
+            super().put(item, block, timeout)
+            if isinstance(item, tuple) and len(item) == 2:
+                stats["max"] = max(stats["max"], self.qsize())
 
-            fut.add_done_callback(done)
-            return fut
-
-    monkeypatch.setattr(scanner_mod, "ThreadPoolExecutor", CountingPool)
+    monkeypatch.setattr(scanner_mod.queue, "SimpleQueue", CountingQueue)
     plat = FakePlatform(wide_tree(depth=5, fan=4, files=1))
     result = Scanner(plat, workers=2).scan(plat.root)
     assert result.dirs > 1000

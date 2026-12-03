@@ -29,11 +29,22 @@ def iter_nodes(root: Node) -> Iterator[Node]:
 
 def top_children(node: Node, n: int, by: str = "size") -> tuple[list[Node], RollUp | None]:
     """Largest n children, plus a roll-up of the rest (None if nothing is left over)."""
-    children = sorted(node.children or (), key=attrgetter(by), reverse=True)
-    top, rest = children[:n], children[n:]
-    if not rest:
-        return top, None
-    return top, RollUp(len(rest), sum(c.size for c in rest), sum(c.size_on_disk for c in rest))
+    children = node.children or ()
+    key = attrgetter(by)
+    if n <= 0:
+        if not children:
+            return [], None
+        return [], RollUp(
+            len(children), sum(c.size for c in children), sum(c.size_on_disk for c in children)
+        )
+    if n >= len(children):
+        return sorted(children, key=key, reverse=True), None
+    top = heapq.nlargest(n, children, key=key)
+    top_size = sum(c.size for c in top)
+    top_disk = sum(c.size_on_disk for c in top)
+    rest_size = sum(c.size for c in children) - top_size
+    rest_disk = sum(c.size_on_disk for c in children) - top_disk
+    return top, RollUp(len(children) - n, rest_size, rest_disk)
 
 
 SORT_KEYS = ("size", "size_on_disk", "name", "mtime")

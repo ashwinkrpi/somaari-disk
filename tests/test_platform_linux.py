@@ -499,3 +499,22 @@ def test_list_all_volumes_runs_lsblk_once_and_drops_mounted(monkeypatch):
         ("/dev/mmcblk0p2", False),
         ("/dev/sdb", False),
     ]
+
+
+def test_lsblk_cache_reuses_when_fingerprint_unchanged(monkeypatch):
+    calls = []
+    fp = [b"parts-1", b"mounts-1"]
+    fake = types.SimpleNamespace(
+        disk_partitions=lambda all: PARTS[:2],
+        disk_usage=lambda m: types.SimpleNamespace(total=GB, used=0, free=GB),
+    )
+    monkeypatch.setitem(sys.modules, "psutil", fake)
+    monkeypatch.setattr(linux, "_run_lsblk", lambda: calls.append(1) or json.dumps(LSBLK))
+    monkeypatch.setattr(linux, "_lsblk_fingerprint", lambda: (fp[0], fp[1]))
+    plat = LinuxPlatform()
+    plat.list_all_volumes()
+    plat.list_all_volumes()
+    assert len(calls) == 1
+    fp[1] = b"mounts-2"
+    plat.list_all_volumes()
+    assert len(calls) == 2

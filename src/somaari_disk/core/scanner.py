@@ -8,10 +8,10 @@ folder is listed, so `Scanner.result` can be read (as a partial tree) while the 
 from __future__ import annotations
 
 import errno
+import queue
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 
 from ..platform.base import Kind, Listing, Platform
@@ -19,6 +19,7 @@ from .models import Node, ScanProgress, ScanResult, ScanWarning
 from .tree import path_segments
 
 ProgressCallback = Callable[[ScanProgress], None]
+_MAX_CACHED_NAMES = 50_000
 
 # errno values that mean the device itself is gone, not just one folder.
 _DEVICE_GONE = frozenset(
@@ -74,10 +75,16 @@ class Scanner:
         self._progress = progress
         self._interval = progress_interval
         self._cancel = threading.Event()
+        self._done_q: (
+            queue.SimpleQueue[tuple[Node, Path, Listing | None, BaseException | None] | None] | None
+        ) = None
         self.result: ScanResult | None = None  # live while scanning; sizes always consistent
 
     def cancel(self) -> None:
         self._cancel.set()
+        done_q = self._done_q
+        if done_q is not None:
+            done_q.put(None)
 
     @property
     def cancelled(self) -> bool:
@@ -108,43 +115,85 @@ class Scanner:
         result.dirs = 1
         root_dev = info.dev
         seen_ids: set[tuple[int | None, int]] = set()
-        names: dict[str, str] = {}  # one string per distinct name; dropped after the scan
+        names: dict[str, str] = {}  # share common names; capped to bound temporary RAM
         total = 0
         last_report = start
 
-        pool = ThreadPoolExecutor(self._workers, thread_name_prefix="scan")
-        # Folders wait in a depth-first stack; only a few are in the pool at once. Submitting
-        # every folder as found kept ~1 KiB per queued Future alive (GBs on big trees).
+        # Folders wait in a depth-first stack; only a few are in the pool at once. Using
+        # SimpleQueue with persistent workers avoids per-directory Future/Condition allocations.
         todo: list[tuple[Node, Path]] = [(root_node, root)]
-        pending: dict[Future[Listing], tuple[Node, Path]] = {}
+        work_q: queue.SimpleQueue[tuple[Node, Path] | None] = queue.SimpleQueue()
+        done_q: queue.SimpleQueue[
+            tuple[Node, Path, Listing | None, BaseException | None] | None
+        ] = queue.SimpleQueue()
+        self._done_q = done_q
         in_flight = self._workers * 2
+        active = 0
+        wait_timeout = self._interval if self._interval > 0 else 0.05
+
+        def worker() -> None:
+            scandir = self._platform.scandir
+            cancel = self._cancel
+            while True:
+                item = work_q.get()
+                if item is None or cancel.is_set():
+                    return
+                node, path = item
+                try:
+                    done_q.put((node, path, scandir(path), None))
+                except BaseException as exc:
+                    done_q.put((node, path, None, exc))
+
+        threads = [
+            threading.Thread(target=worker, daemon=True, name=f"scan-{i}")
+            for i in range(self._workers)
+        ]
+        for t in threads:
+            t.start()
+
         try:
-            while pending or todo:
-                while todo and len(pending) < in_flight:
-                    item = todo.pop()
-                    pending[pool.submit(self._platform.scandir, item[1])] = item
+            while active or todo:
+                while todo and active < in_flight:
+                    work_q.put(todo.pop())
+                    active += 1
                 if self._cancel.is_set():
                     result.cancelled = True
                     break
                 if result.volume_lost:
                     break
-                done, _ = wait(pending, timeout=self._interval, return_when=FIRST_COMPLETED)
-                for fut in done:
-                    node, path = pending.pop(fut)
+                try:
+                    first = done_q.get(timeout=wait_timeout)
+                except queue.Empty:
+                    first = None
+                else:
+                    if first is None:
+                        continue
+                # Drain any already-completed listings while keeping workers fed.
+                batch = [first] if first is not None else []
+                while len(batch) < in_flight:
                     try:
-                        listing = fut.result()
-                    except OSError as e:
-                        if not isinstance(e, PermissionError) and self._lost(root, root_dev, e):
+                        nxt = done_q.get_nowait()
+                    except queue.Empty:
+                        break
+                    if nxt is not None:
+                        batch.append(nxt)
+                for node, path, listing, err in batch:
+                    active -= 1
+                    if err is not None:
+                        if not isinstance(err, OSError):
+                            raise err
+                        if not isinstance(err, PermissionError) and self._lost(root, root_dev, err):
                             result.volume_lost = True
                             result.warnings.append(
-                                ScanWarning("volume_lost", (), e.strerror or str(e))
+                                ScanWarning("volume_lost", (), err.strerror or str(err))
                             )
                             break
-                        result.warnings.append(_warning(e, path_segments(node)))
+                        result.warnings.append(_warning(err, path_segments(node)))
                         continue
+                    assert listing is not None
                     base = path_segments(node) if listing.errors else ()
-                    for name, err in listing.errors:
-                        result.warnings.append(_warning(err, (*base, name)))
+                    for name, werr in listing.errors:
+                        result.warnings.append(_warning(werr, (*base, name)))
                     children = node.children
                     assert children is not None
                     added = added_on_disk = 0
@@ -152,7 +201,11 @@ class Scanner:
                         if e.kind is Kind.LINK:
                             result.links_skipped += 1
                             continue
-                        name = names.setdefault(e.name, e.name)
+                        name = names.get(e.name)
+                        if name is None:
+                            name = e.name
+                            if len(names) < _MAX_CACHED_NAMES:
+                                names[name] = name
                         if e.kind is Kind.DIR:
                             child = Node(name, True, 0, e.size_on_disk, e.mtime, node)
                             result.dirs += 1
@@ -183,14 +236,29 @@ class Scanner:
                             added_on_disk += on_disk
                         children.append(child)
                     _add_up(node, added, added_on_disk)
-                now = time.monotonic()
-                if self._progress and now - last_report >= self._interval:
-                    last_report = now
-                    self._report(result, total, now - start)
+                    while todo and active < in_flight:
+                        work_q.put(todo.pop())
+                        active += 1
+                    if self._progress and self._interval <= 0:
+                        self._report(result, total, time.monotonic() - start)
+                        if self._cancel.is_set():
+                            result.cancelled = True
+                            break
+                if result.cancelled or result.volume_lost:
+                    break
+                if self._progress and self._interval > 0:
+                    now = time.monotonic()
+                    if now - last_report >= self._interval:
+                        last_report = now
+                        self._report(result, total, now - start)
         finally:
+            self._done_q = None
+            for _ in threads:
+                work_q.put(None)
             # Don't wait on workers that may be stuck on a cancelled scan or a dead device.
-            stop_now = result.cancelled or result.volume_lost
-            pool.shutdown(wait=not stop_now, cancel_futures=True)
+            if not (result.cancelled or result.volume_lost):
+                for t in threads:
+                    t.join()
 
         result.elapsed = time.monotonic() - start
         if self._progress:

@@ -796,3 +796,51 @@ def test_volumes_changed_carries_unmounted():
         assert [v["id"] for v in ev["volumes"]] == ["dev-a"]
     finally:
         api.shutdown()
+
+
+def test_scan_and_get_usage_query_volumes_once():
+    class SpyPlat(FakePlatform):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self.vol_calls = 0
+
+        def list_volumes(self):
+            self.vol_calls += 1
+            return super().list_volumes()
+
+    plat = SpyPlat(sample_tree(), volumes=[vol()])
+    rec = Recorder()
+    api = Api(plat, rec, progress_interval=0.01)
+    assert api.scan("dev-a")["ok"]
+    assert plat.vol_calls == 1
+    assert rec.done.wait(5)
+    assert api.get_usage("dev-a")["ok"]
+    assert plat.vol_calls == 2
+
+
+def test_get_details_can_skip_fs_meta():
+    class SpyPlat(FakePlatform):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self.meta_calls = 0
+
+        def owner_and_perms(self, path):
+            self.meta_calls += 1
+            return super().owner_and_perms(path)
+
+        def created(self, path):
+            self.meta_calls += 1
+            return super().created(path)
+
+        def is_hidden(self, path):
+            self.meta_calls += 1
+            return super().is_hidden(path)
+
+    plat = SpyPlat(sample_tree(), volumes=[vol()])
+    rec = Recorder()
+    api = Api(plat, rec, progress_interval=0.01)
+    assert api.scan("dev-a")["ok"]
+    assert rec.done.wait(5)
+    d = api.get_details(["Docs"], False)
+    assert d["ok"] and d["path"] == str(ROOT / "Docs") and d["trash_blocked"] is None
+    assert plat.meta_calls == 0
