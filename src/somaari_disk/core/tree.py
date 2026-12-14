@@ -27,6 +27,15 @@ def iter_nodes(root: Node) -> Iterator[Node]:
             stack.extend(node.children)
 
 
+def _sum_sizes(nodes: list[Node] | tuple[Node, ...]) -> tuple[int, int]:
+    total_size = 0
+    total_disk = 0
+    for c in nodes:
+        total_size += c.size
+        total_disk += c.size_on_disk
+    return total_size, total_disk
+
+
 def top_children(node: Node, n: int, by: str = "size") -> tuple[list[Node], RollUp | None]:
     """Largest n children, plus a roll-up of the rest (None if nothing is left over)."""
     children = node.children or ()
@@ -34,17 +43,14 @@ def top_children(node: Node, n: int, by: str = "size") -> tuple[list[Node], Roll
     if n <= 0:
         if not children:
             return [], None
-        return [], RollUp(
-            len(children), sum(c.size for c in children), sum(c.size_on_disk for c in children)
-        )
+        total_size, total_disk = _sum_sizes(children)
+        return [], RollUp(len(children), total_size, total_disk)
     if n >= len(children):
         return sorted(children, key=key, reverse=True), None
     top = heapq.nlargest(n, children, key=key)
-    top_size = sum(c.size for c in top)
-    top_disk = sum(c.size_on_disk for c in top)
-    rest_size = sum(c.size for c in children) - top_size
-    rest_disk = sum(c.size_on_disk for c in children) - top_disk
-    return top, RollUp(len(children) - n, rest_size, rest_disk)
+    top_size, top_disk = _sum_sizes(top)
+    total_size, total_disk = _sum_sizes(children)
+    return top, RollUp(len(children) - n, total_size - top_size, total_disk - top_disk)
 
 
 SORT_KEYS = ("size", "size_on_disk", "name", "mtime")
@@ -82,6 +88,8 @@ def _child(node: Node, name: str) -> Node | None:
     # A non-UTF-8 name may come back from the UI with U+FFFD in place of its raw bytes:
     # accept that only when exactly one child matches.
     shown = display_name(name)
+    if "\ufffd" not in shown:
+        return None
     matches = [c for c in children if c.name != shown and display_name(c.name) == shown]
     return matches[0] if len(matches) == 1 else None
 

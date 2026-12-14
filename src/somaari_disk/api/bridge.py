@@ -226,6 +226,11 @@ class Api:
     def shutdown(self) -> dict:
         self.cancel_scan()
         self._watcher.stop()
+        with self._lock:
+            self._result = None
+            self._scanner = None
+            self._thread = None
+            self._clear_warnings()
         return {"ok": True}
 
     @_guard
@@ -296,6 +301,7 @@ class Api:
             )
             self._scan_id, self._scanner = scan_id, scanner
             self._result, self._location, self._scanned_at = None, location, None
+            self._clear_warnings()
             cached = bool(use_cache) and self._store is not None and self._store.has(location)
             self._thread = threading.Thread(
                 target=self._run_scan,
@@ -351,6 +357,7 @@ class Api:
             failed = not result.root.is_dir and result.files == 0
             if not failed:
                 self._result, self._scanned_at = result, scanned_at
+        warning_counts = self._warning_counts(result)
         log.info(
             "scan %d done: files=%d dirs=%d %.2fs cancelled=%s lost=%s warnings=%s cached=%s",
             scan_id,
@@ -359,7 +366,7 @@ class Api:
             result.elapsed,
             result.cancelled,
             result.volume_lost,
-            self._warning_counts(result),
+            warning_counts,
             loaded is not None,
         )
         payload: dict[str, Any] = {
@@ -374,7 +381,7 @@ class Api:
             "size": result.root.size,
             "size_on_disk": result.root.size_on_disk,
             "elapsed": result.elapsed,
-            "warnings": self._warning_counts(result),
+            "warnings": warning_counts,
             "breadcrumb": self._breadcrumb(result, ()),
         }
         if failed:
@@ -440,13 +447,17 @@ class Api:
             "share_parent": _share(getattr(node, by), getattr(parent, by)) if parent else 1.0,
         }
 
+    def _clear_warnings(self) -> None:
+        self._warn_result = None
+        self._warn_seen = 0
+        self._problems_cache = {}
+        self._other_fs_cache = []
+
     def _sync_warnings(self, result: ScanResult) -> None:
         """Incrementally index scan warnings (append-only) for O(1) lookups."""
         if self._warn_result is not result:
+            self._clear_warnings()
             self._warn_result = result
-            self._warn_seen = 0
-            self._problems_cache = {}
-            self._other_fs_cache = []
         warnings = result.warnings
         n = len(warnings)
         if self._warn_seen < n:

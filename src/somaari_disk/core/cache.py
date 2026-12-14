@@ -50,11 +50,14 @@ def dump(result: ScanResult, fp: IO[str], scanned_at: int) -> None:
     }
     fp.write(json.dumps(header, separators=(",", ":")) + "\n")
     stack: list[tuple[Node, int]] = [(result.root, 0)]
+    stack_append = stack.append
+    stack_pop = stack.pop
     buf: list[str] = []
+    buf_append = buf.append
     enc = _encode_str
     while stack:
-        node, depth = stack.pop()
-        buf.append(
+        node, depth = stack_pop()
+        buf_append(
             f"[{depth},{enc(node.name)},{1 if node.is_dir else 0},"
             f"{node.size},{node.size_on_disk},{node.mtime}]\n"
         )
@@ -63,8 +66,9 @@ def dump(result: ScanResult, fp: IO[str], scanned_at: int) -> None:
             buf.clear()
         if node.children:
             d1 = depth + 1
-            stack.extend((c, d1) for c in reversed(node.children))
-    buf.append('"end"\n')  # a file without this line was cut short (crash, full disk)
+            for c in reversed(node.children):
+                stack_append((c, d1))
+    buf_append('"end"\n')  # a file without this line was cut short (crash, full disk)
     fp.write("".join(buf))
 
 
@@ -77,7 +81,11 @@ def load(fp: Iterable[str]) -> tuple[ScanResult, int]:
         if not isinstance(header, dict) or header.get("format") != FORMAT:
             raise CacheError("unknown format")
         parents: list[Node] = []  # parents[d] = latest dir at depth d
+        parents_append = parents.append
         names: dict[str, str] = {}  # share repeated names, capped to bound temporary RAM
+        names_sd = names.setdefault
+        names_get = names.get
+        cache_names = True
         root: Node | None = None
         complete = False
         readlines = getattr(fp, "readlines", None)
@@ -89,7 +97,17 @@ def load(fp: Iterable[str]) -> tuple[ScanResult, int]:
                 if line == '"end"\n':
                     complete = True
                     break
-                row = _loads_line(raw_decode, line)
+                if line and line[0] not in " \t\r\n":
+                    row, end = raw_decode(line)
+                    n = len(line)
+                    if (
+                        end < n
+                        and not (end == n - 1 and line[end] == "\n")
+                        and not line[end:].isspace()
+                    ):
+                        raise CacheError("trailing data")
+                else:
+                    row = _loads_line(raw_decode, line)
                 if row == "end":
                     complete = True
                     break
@@ -97,11 +115,12 @@ def load(fp: Iterable[str]) -> tuple[ScanResult, int]:
                 if (depth == 0) != (root is None) or depth > len(parents):
                     raise CacheError("bad tree order")
                 parent = parents[depth - 1] if depth else None
-                cached_name = names.get(name)
-                if cached_name is None:
-                    if len(names) < _MAX_CACHED_NAMES:
-                        names[name] = name
-                    cached_name = name
+                if cache_names:
+                    cached_name = names_sd(name, name)
+                    if len(names) >= _MAX_CACHED_NAMES:
+                        cache_names = False
+                else:
+                    cached_name = names_get(name, name)
                 node = Node(cached_name, bool(is_dir), size, on_disk, mtime, parent)
                 if parent is None:
                     root = node
@@ -110,7 +129,7 @@ def load(fp: Iterable[str]) -> tuple[ScanResult, int]:
                     parent.children.append(node)
                 if is_dir:
                     del parents[depth:]
-                    parents.append(node)
+                    parents_append(node)
             if complete:
                 break
         if root is None or not complete:

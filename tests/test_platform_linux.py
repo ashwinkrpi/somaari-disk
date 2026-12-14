@@ -518,3 +518,25 @@ def test_lsblk_cache_reuses_when_fingerprint_unchanged(monkeypatch):
     fp[1] = b"mounts-2"
     plat.list_all_volumes()
     assert len(calls) == 2
+
+
+def test_lsblk_cache_reuses_parsed_unmounted_volumes(monkeypatch):
+    parse_calls = []
+    orig_parse = linux._parse_lsblk_json
+    monkeypatch.setattr(
+        linux, "_parse_lsblk_json", lambda t: parse_calls.append(1) or orig_parse(t)
+    )
+    fake = types.SimpleNamespace(
+        disk_partitions=lambda all: PARTS[:2],
+        disk_usage=lambda m: types.SimpleNamespace(total=GB, used=0, free=GB),
+    )
+    monkeypatch.setitem(sys.modules, "psutil", fake)
+    monkeypatch.setattr(linux, "_run_lsblk", lambda: json.dumps(CARD_LSBLK))
+    monkeypatch.setattr(linux, "_lsblk_fingerprint", lambda: (b"p", b"m"))
+    plat = LinuxPlatform()
+    v1 = plat.list_all_volumes()
+    v2 = plat.list_all_volumes()
+    u1 = plat.list_unmounted()
+    assert len(parse_calls) == 1
+    assert [v.id for v in v1] == [v.id for v in v2]
+    assert [v.id for v in u1] == ["uuid:AB-12", "/dev/mmcblk0p2", "/dev/sdb"]

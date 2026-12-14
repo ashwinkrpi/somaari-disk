@@ -159,26 +159,34 @@ function locationOptions() {
   return opts;
 }
 
+let lastLocationKey = null;
+
 function renderTop() {
   const sel = $("location");
   const opts = locationOptions();
-  sel.replaceChildren(
-    ...opts.map((o) => {
-      const el = document.createElement("option");
-      el.value = o.id;
-      el.textContent = o.text;
-      return el;
-    }),
-  );
   const known = opts.some((o) => o.id === state.location);
-  if (state.location && !known) {
-    const el = document.createElement("option");
-    el.value = state.location;
-    el.textContent = "Disconnected drive";
-    el.disabled = true;
-    sel.append(el);
+  const missing = state.location && !known ? state.location : "";
+  const locKey = `${opts.map((o) => `${o.id}\0${o.text}`).join("\u0001")}\u0002${missing}`;
+  if (locKey !== lastLocationKey) {
+    lastLocationKey = locKey;
+    sel.replaceChildren(
+      ...opts.map((o) => {
+        const opt = document.createElement("option");
+        opt.value = o.id;
+        opt.textContent = o.text;
+        return opt;
+      }),
+    );
+    if (missing) {
+      const opt = document.createElement("option");
+      opt.value = missing;
+      opt.textContent = "Disconnected drive";
+      opt.disabled = true;
+      sel.append(opt);
+    }
   }
-  sel.value = state.location ?? "";
+  const nextVal = state.location ?? "";
+  if (sel.value !== nextVal) sel.value = nextVal;
   sel.disabled = opts.length === 0 || state.mounting;
 
   $("up").disabled = !state.folder || state.folder.is_root;
@@ -251,8 +259,16 @@ function renderListMeta() {
   $("list-meta").textContent = parts.join(" · ");
 }
 
+let childMapFolder = null;
+let childMap = new Map();
+
 function childByName(name) {
-  return state.folder && name !== null ? state.folder.children.find((c) => c.name === name) : null;
+  if (!state.folder || name === null) return null;
+  if (childMapFolder !== state.folder) {
+    childMapFolder = state.folder;
+    childMap = new Map(state.folder.children.map((c) => [c.name, c]));
+  }
+  return childMap.get(name) ?? null;
 }
 
 function rowNames() {
@@ -326,15 +342,18 @@ function updateRow(b, c) {
     r.fill.style.width = width;
     r.width = width;
   }
-  if (r.sizeText !== sizeText) {
+  const sizeChanged = r.sizeText !== sizeText;
+  if (sizeChanged) {
     r.sizeEl.textContent = sizeText;
     r.sizeText = sizeText;
   }
-  if (r.pctText !== pctText) {
+  const pctChanged = r.pctText !== pctText;
+  if (pctChanged) {
     r.pctEl.textContent = pctText;
     r.pctText = pctText;
   }
-  if (r.flag !== flag) {
+  const flagChanged = r.flag !== flag;
+  if (flagChanged) {
     if (flag && !r.flagEl) {
       r.flagEl = el("span", "row-flag", flag);
       r.name.append(r.flagEl);
@@ -346,22 +365,51 @@ function updateRow(b, c) {
     }
     r.flag = flag;
   }
-  b.setAttribute("aria-label", rowAriaLabel(c, flag));
+  if (sizeChanged || pctChanged || flagChanged) b.setAttribute("aria-label", rowAriaLabel(c, flag));
 }
 
-function makeRestRow(rest, parentSize) {
+let restRow = null;
+
+function getRestRow(rest, parentSize) {
   const share = parentSize > 0 ? rest.size / parentSize : 0;
-  const d = el("div", "row row-rest");
-  const name = el("span", "row-name");
-  name.append(icon("more"), el("span", "row-text", `Other (${count(rest.count, "item", "items")})`));
-  const bar = el("span", "row-bar");
-  const fill = el("span", "row-fill");
-  fill.style.width = `${Math.min(100, share * 100)}%`;
-  bar.append(fill);
-  d.append(name, bar, el("span", "row-size", formatSize(rest.size)), el("span", "row-pct", formatPercent(share)));
-  const li = el("li");
-  li.append(d);
-  return li;
+  const nameText = `Other (${count(rest.count, "item", "items")})`;
+  const width = `${Math.min(100, share * 100)}%`;
+  const sizeText = formatSize(rest.size);
+  const pctText = formatPercent(share);
+  if (!restRow) {
+    const d = el("div", "row row-rest");
+    const name = el("span", "row-name");
+    const nameEl = el("span", "row-text", nameText);
+    name.append(icon("more"), nameEl);
+    const bar = el("span", "row-bar");
+    const fill = el("span", "row-fill");
+    fill.style.width = width;
+    bar.append(fill);
+    const sizeEl = el("span", "row-size", sizeText);
+    const pctEl = el("span", "row-pct", pctText);
+    d.append(name, bar, sizeEl, pctEl);
+    const li = el("li");
+    li.append(d);
+    restRow = { li, nameEl, fill, sizeEl, pctEl, nameText, sizeText, pctText, width };
+  } else {
+    if (restRow.nameText !== nameText) {
+      restRow.nameEl.textContent = nameText;
+      restRow.nameText = nameText;
+    }
+    if (restRow.width !== width) {
+      restRow.fill.style.width = width;
+      restRow.width = width;
+    }
+    if (restRow.sizeText !== sizeText) {
+      restRow.sizeEl.textContent = sizeText;
+      restRow.sizeText = sizeText;
+    }
+    if (restRow.pctText !== pctText) {
+      restRow.pctEl.textContent = pctText;
+      restRow.pctText = pctText;
+    }
+  }
+  return restRow.li;
 }
 
 function rowButtons() {
@@ -403,7 +451,7 @@ function renderRows(focus) {
       nextList.push(btn);
       items.push(li);
     }
-    if (f.rest) items.push(makeRestRow(f.rest, f.node.size));
+    if (f.rest) items.push(getRestRow(f.rest, f.node.size));
   }
   rowMap = nextMap;
   rowList = nextList;
@@ -439,11 +487,19 @@ function noticeFor() {
   return null;
 }
 
+let lastNoticeKey = null;
+
 function renderNotice() {
   const box = $("notice");
   const n = noticeFor();
   box.hidden = !n;
-  if (!n) return;
+  if (!n) {
+    lastNoticeKey = null;
+    return;
+  }
+  const key = `${n.kind || ""}\0${n.icon}\0${n.text}`;
+  if (key === lastNoticeKey) return;
+  lastNoticeKey = key;
   box.dataset.kind = n.kind || "";
   box.replaceChildren(icon(n.icon), el("span", null, n.text));
 }

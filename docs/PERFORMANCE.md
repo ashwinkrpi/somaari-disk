@@ -90,3 +90,21 @@ All items below have been implemented and verified against the test suite (`359 
 
 - **Sequential startup IPC (`ui/app.js`)** — **Done**
   - **Change:** Updated `start()` to run `call("get_prefs")` and `loadVolumes()` concurrently via `Promise.all` (applying theme immediately once prefs resolve).
+
+## 6. Follow-Up Review & Memory/DOM Improvements
+
+- **Smaller `Node` slot layout (`src/somaari_disk/core/models.py`)** — **Done**
+  - **Finding:** `Node` stored `is_dir` and `children` slots on every file (`~90%` of the tree), placing every node in a `96 B` pymalloc bucket (`88 B` `sys.getsizeof`).
+  - **Change:** Split directory storage into `DirNode(Node)` (`80 B`) with `Node` holding 5 slots (`72 B`, `80 B` pymalloc bucket) and class-level `is_dir`/`children` defaults.
+  - **Result:** `bench --files 200000` scan RSS growth dropped from **30 MiB to 27 MiB** and post-load RSS dropped from **79 MiB to 76 MiB** (~16 MiB saved per 1M nodes).
+
+- **Stale `ScanResult` retention & duplicate warning count (`src/somaari_disk/api/bridge.py`)** — **Done**
+  - **Finding:** `Api._warn_result` kept a strong reference to the previous `ScanResult` tree when starting a new scan or shutting down, and `_run_scan()` computed `_warning_counts(result)` twice.
+  - **Change:** Added `_clear_warnings()` called on `scan()` and `shutdown()` (also clearing `_result`/`_scanner`/`_thread` on shutdown), and reused the computed `warning_counts` in `_run_scan()`.
+
+- **Cached unmounted volume parsing & fast `_info` (`src/somaari_disk/platform/linux.py`, `src/somaari_disk/platform/local.py`)** — **Done**
+  - **Finding:** `LinuxPlatform.list_all_volumes()` re-ran `unmounted_from_lsblk(text)` (`json.loads`) on every 3 s `VolumeWatcher` poll even on cache hits, and `LocalPlatform._info()` ran `getattr(s, "st_file_attributes", 0)` (raising/catching `AttributeError` in C) and `stat.S_IS*` calls on every file.
+  - **Change:** Cached `(devices, unmounted_tuple)` once per `lsblk` refresh (filtering `SKIP_FS` before sorting in `build_volumes()`), and specialized `LocalPlatform._info()` using bitmask `st_mode` checks and module-level `os.stat_result` capability flags.
+
+- **Tree, cache, and UI refresh polish (`src/somaari_disk/core/tree.py`, `src/somaari_disk/core/cache.py`, `src/somaari_disk/api/scan_store.py`, `src/somaari_disk/core/scanner.py`, `src/somaari_disk/ui/app.js`)** — **Done**
+  - **Change:** Single-pass `_sum_sizes()` in `top_children()`, `\ufffd` fast-exit in `_child()`, `io.BufferedReader(262_144)` around `GzipFile` in `ScanStore.load()`, inlined fast-path decoding and non-generator DFS stack push in `cache.py`, `setdefault`/`get` name caching in `scanner.py`/`cache.py`, and in-place patching in `ui/app.js` for the "Other" roll-up row (`getRestRow`), `#location` select options, `#notice` banner, unchanged `aria-label` attributes, and $O(1)$ `childByName()`.

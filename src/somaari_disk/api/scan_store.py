@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import io
 import logging
 import threading
 import time
@@ -66,7 +67,11 @@ class ScanStore:
         path = self.path_for(location)
         start = time.monotonic()
         try:
-            with gzip.open(path, "rt", encoding="ascii") as fp:
+            with (
+                gzip.GzipFile(path, "rb") as gz,
+                io.BufferedReader(gz, 262_144) as br,
+                io.TextIOWrapper(br, encoding="ascii") as fp,
+            ):
                 result, scanned_at = cache.load(fp)
         except FileNotFoundError:
             return None

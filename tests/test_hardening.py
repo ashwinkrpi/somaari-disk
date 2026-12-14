@@ -643,3 +643,17 @@ def test_bench_main_reports():
 def test_scan_warning_paths_survive_cache():
     result = ScanResult(Node("r", True), Path("r"), [ScanWarning("permission", (BAD, "x"), "m")])
     assert roundtrip(result)[0].warnings == result.warnings
+
+
+def test_file_and_dir_node_layout():
+    import sys
+
+    from somaari_disk.core.models import DirNode
+
+    f = Node("file.bin", False, 10, 4096, 5)
+    d = Node("dir", True, 0, 4096, 5)
+    assert isinstance(f, Node) and not isinstance(f, DirNode)
+    assert isinstance(d, Node) and isinstance(d, DirNode)
+    assert not f.is_dir and f.children is None
+    assert d.is_dir and d.children == []
+    assert sys.getsizeof(f) < 88 and sys.getsizeof(d) < 88

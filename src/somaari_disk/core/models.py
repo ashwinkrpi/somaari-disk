@@ -7,30 +7,45 @@ from pathlib import Path
 
 from ..platform.base import Permissions, Volume
 
-__all__ = ["Node", "Permissions", "RollUp", "ScanProgress", "ScanResult", "ScanWarning", "Volume"]
+__all__ = [
+    "DirNode",
+    "Node",
+    "Permissions",
+    "RollUp",
+    "ScanProgress",
+    "ScanResult",
+    "ScanWarning",
+    "Volume",
+]
 
 
 class Node:
-    """One file or folder. Slots keep the tree compact; dirs have a children list."""
+    """One file or folder. Slots keep the tree compact; DirNode adds a children list."""
 
-    __slots__ = ("name", "is_dir", "size", "size_on_disk", "mtime", "parent", "children")
+    __slots__ = ("name", "size", "size_on_disk", "mtime", "parent")
+    is_dir = False
+    children: list[Node] | None = None
 
-    def __init__(
-        self,
+    def __new__(
+        cls,
         name: str,
         is_dir: bool = False,
         size: int = 0,
         size_on_disk: int = 0,
         mtime: int = 0,
         parent: Node | None = None,
-    ):
+    ) -> Node:
+        if is_dir:
+            self = object.__new__(DirNode if cls is Node else cls)
+            self.children = []
+        else:
+            self = object.__new__(cls)
         self.name = name
-        self.is_dir = is_dir
         self.size = size
         self.size_on_disk = size_on_disk
         self.mtime = mtime
         self.parent = parent
-        self.children: list[Node] | None = [] if is_dir else None
+        return self
 
     @property
     def child_count(self) -> int:
@@ -38,6 +53,13 @@ class Node:
 
     def __repr__(self) -> str:
         return f"Node({self.name!r}, dir={self.is_dir}, size={self.size})"
+
+
+class DirNode(Node):
+    """Directory node with a children list."""
+
+    __slots__ = ("children",)
+    is_dir = True
 
 
 @dataclass(frozen=True, slots=True)

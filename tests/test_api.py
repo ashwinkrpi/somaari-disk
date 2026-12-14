@@ -844,3 +844,19 @@ def test_get_details_can_skip_fs_meta():
     d = api.get_details(["Docs"], False)
     assert d["ok"] and d["path"] == str(ROOT / "Docs") and d["trash_blocked"] is None
     assert plat.meta_calls == 0
+
+
+def test_scan_and_shutdown_release_previous_result():
+    api, _, rec = scanned()
+    assert api.get_children([])["ok"]
+    first_result = api._result
+    assert api._warn_result is first_result
+    rec.done.clear()
+    assert api.scan("dev-a")["ok"]
+    assert api._warn_result is None
+    assert rec.done.wait(5)
+    assert api._result is not first_result
+    api.shutdown()
+    assert api._result is None
+    assert api._warn_result is None
+    assert api._scanner is None

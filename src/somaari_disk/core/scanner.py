@@ -116,17 +116,24 @@ class Scanner:
         root_dev = info.dev
         seen_ids: set[tuple[int | None, int]] = set()
         names: dict[str, str] = {}  # share common names; capped to bound temporary RAM
+        names_sd = names.setdefault
+        names_get = names.get
+        cache_names = True
         total = 0
         last_report = start
 
         # Folders wait in a depth-first stack; only a few are in the pool at once. Using
         # SimpleQueue with persistent workers avoids per-directory Future/Condition allocations.
         todo: list[tuple[Node, Path]] = [(root_node, root)]
+        todo_append = todo.append
+        todo_pop = todo.pop
         work_q: queue.SimpleQueue[tuple[Node, Path] | None] = queue.SimpleQueue()
+        work_put = work_q.put
         done_q: queue.SimpleQueue[
             tuple[Node, Path, Listing | None, BaseException | None] | None
         ] = queue.SimpleQueue()
         self._done_q = done_q
+        warnings_append = result.warnings.append
         in_flight = self._workers * 2
         active = 0
         wait_timeout = self._interval if self._interval > 0 else 0.05
@@ -154,7 +161,7 @@ class Scanner:
         try:
             while active or todo:
                 while todo and active < in_flight:
-                    work_q.put(todo.pop())
+                    work_put(todo_pop())
                     active += 1
                 if self._cancel.is_set():
                     result.cancelled = True
@@ -184,28 +191,30 @@ class Scanner:
                             raise err
                         if not isinstance(err, PermissionError) and self._lost(root, root_dev, err):
                             result.volume_lost = True
-                            result.warnings.append(
+                            warnings_append(
                                 ScanWarning("volume_lost", (), err.strerror or str(err))
                             )
                             break
-                        result.warnings.append(_warning(err, path_segments(node)))
+                        warnings_append(_warning(err, path_segments(node)))
                         continue
                     assert listing is not None
                     base = path_segments(node) if listing.errors else ()
                     for name, werr in listing.errors:
-                        result.warnings.append(_warning(werr, (*base, name)))
+                        warnings_append(_warning(werr, (*base, name)))
                     children = node.children
                     assert children is not None
+                    children_append = children.append
                     added = added_on_disk = 0
                     for e in listing.entries:
                         if e.kind is Kind.LINK:
                             result.links_skipped += 1
                             continue
-                        name = names.get(e.name)
-                        if name is None:
-                            name = e.name
-                            if len(names) < _MAX_CACHED_NAMES:
-                                names[name] = name
+                        if cache_names:
+                            name = names_sd(e.name, e.name)
+                            if len(names) >= _MAX_CACHED_NAMES:
+                                cache_names = False
+                        else:
+                            name = names_get(e.name, e.name)
                         if e.kind is Kind.DIR:
                             child = Node(name, True, 0, e.size_on_disk, e.mtime, node)
                             result.dirs += 1
@@ -214,11 +223,11 @@ class Scanner:
                             )
                             if other_fs and not self._cross_mounts:
                                 child.size_on_disk = 0
-                                result.warnings.append(
+                                warnings_append(
                                     ScanWarning("other_filesystem", path_segments(child))
                                 )
                             else:
-                                todo.append((child, path / name))
+                                todo_append((child, path / name))
                             added_on_disk += child.size_on_disk
                         else:
                             size, on_disk = e.size, e.size_on_disk
@@ -234,10 +243,10 @@ class Scanner:
                             total += size
                             added += size
                             added_on_disk += on_disk
-                        children.append(child)
+                        children_append(child)
                     _add_up(node, added, added_on_disk)
                     while todo and active < in_flight:
-                        work_q.put(todo.pop())
+                        work_put(todo_pop())
                         active += 1
                     if self._progress and self._interval <= 0:
                         self._report(result, total, time.monotonic() - start)

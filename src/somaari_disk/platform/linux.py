@@ -66,8 +66,17 @@ def _flag(v: object) -> bool:
     return v is True or v in ("1", 1, "true")  # lsblk < 2.37 prints "0"/"1"
 
 
-def parse_lsblk(text: str) -> dict[str, dict]:
-    """Device facts keyed by device path and by mount point. Disk-level facts are inherited."""
+def _parse_lsblk_json(text: str) -> dict | None:
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _devices_from_lsblk(data: dict | None) -> dict[str, dict]:
+    if not data:
+        return {}
     out: dict[str, dict] = {}
 
     def walk(devs: list[dict], parent: dict) -> None:
@@ -85,13 +94,13 @@ def parse_lsblk(text: str) -> dict[str, dict]:
                     out[key] = info
             walk(d.get("children") or [], info)
 
-    try:
-        data = json.loads(text)
-    except ValueError:
-        return {}
-    if isinstance(data, dict):
-        walk(data.get("blockdevices") or [], {"removable": False})
+    walk(data.get("blockdevices") or [], {"removable": False})
     return out
+
+
+def parse_lsblk(text: str) -> dict[str, dict]:
+    """Device facts keyed by device path and by mount point. Disk-level facts are inherited."""
+    return _devices_from_lsblk(_parse_lsblk_json(text))
 
 
 def _int(v: object) -> int:
@@ -101,8 +110,9 @@ def _int(v: object) -> int:
         return 0  # lsblk without -b, or a missing size
 
 
-def unmounted_from_lsblk(text: str) -> list[Volume]:
-    """Removable partitions with a mountable filesystem and no mount point, from lsblk JSON."""
+def _unmounted_from_lsblk(data: dict | None) -> list[Volume]:
+    if not data:
+        return []
     out: list[Volume] = []
 
     def walk(devs: list[dict], parent: dict) -> None:
@@ -144,13 +154,13 @@ def unmounted_from_lsblk(text: str) -> list[Volume]:
                 )
             walk(kids, {"removable": removable, "model": model, "tran": d.get("tran") or ""})
 
-    try:
-        data = json.loads(text)
-    except ValueError:
-        return []
-    if isinstance(data, dict):
-        walk(data.get("blockdevices") or [], {"removable": False, "model": "", "tran": ""})
+    walk(data.get("blockdevices") or [], {"removable": False, "model": "", "tran": ""})
     return out
+
+
+def unmounted_from_lsblk(text: str) -> list[Volume]:
+    """Removable partitions with a mountable filesystem and no mount point, from lsblk JSON."""
+    return _unmounted_from_lsblk(_parse_lsblk_json(text))
 
 
 def parse_mount_output(text: str) -> Path | None:
@@ -173,10 +183,9 @@ def build_volumes(
     seen: set[str] = set()
     ids: set[str] = set()
     vols: list[Volume] = []
-    for p in sorted(partitions, key=lambda p: len(p.mountpoint)):
+    filtered = [p for p in partitions if p.mountpoint and (p.fstype or "") not in SKIP_FS]
+    for p in sorted(filtered, key=lambda p: len(p.mountpoint)):
         fs = p.fstype or ""
-        if fs in SKIP_FS or not p.mountpoint:
-            continue
         is_dev = PurePosixPath(p.device).parts[1:2] == ("dev",)
         key = p.device if is_dev else f"{fs}:{p.mountpoint}"
         if key in seen:  # bind mount or second mount of the same filesystem
@@ -322,10 +331,12 @@ def _lsblk_fingerprint() -> tuple[bytes, bytes] | None:
 class LinuxPlatform(LocalPlatform):
     def __init__(self) -> None:
         self._lsblk_lock = threading.Lock()
-        self._lsblk_cache: tuple[tuple[bytes, bytes], float, str, dict[str, dict]] | None = None
+        self._lsblk_cache: (
+            tuple[tuple[bytes, bytes], float, dict[str, dict], tuple[Volume, ...]] | None
+        ) = None
 
-    def _lsblk_data(self) -> tuple[str, dict[str, dict]]:
-        """Return (raw_json, parsed_devices), reusing cached lsblk output while procfs matches."""
+    def _lsblk_data(self) -> tuple[dict[str, dict], tuple[Volume, ...]]:
+        """Return (parsed_devices, unmounted_volumes), reusing cache while procfs matches."""
         fp = _lsblk_fingerprint()
         now = time.monotonic()
         with self._lsblk_lock:
@@ -338,11 +349,13 @@ class LinuxPlatform(LocalPlatform):
             ):
                 return cached[2], cached[3]
         text = _run_lsblk()
-        parsed = parse_lsblk(text)
+        data = _parse_lsblk_json(text)
+        parsed = _devices_from_lsblk(data)
+        unmounted = tuple(_unmounted_from_lsblk(data))
         if text and fp is not None:
             with self._lsblk_lock:
-                self._lsblk_cache = (fp, now, text, parsed)
-        return text, parsed
+                self._lsblk_cache = (fp, now, parsed, unmounted)
+        return parsed, unmounted
 
     def list_volumes(self) -> list[Volume]:
         import psutil  # lazy: not needed for scans
@@ -351,23 +364,23 @@ class LinuxPlatform(LocalPlatform):
             parts = psutil.disk_partitions(all=True)
         except OSError:
             return []
-        _, devices = self._lsblk_data()
+        devices, _ = self._lsblk_data()
         return build_volumes(parts, devices, _usage)
 
     def list_unmounted(self) -> list[Volume]:
-        text, _ = self._lsblk_data()
-        return unmounted_from_lsblk(text)
+        _, unmounted = self._lsblk_data()
+        return list(unmounted)
 
     def list_all_volumes(self) -> list[Volume]:
         import psutil
 
-        text, devices = self._lsblk_data()  # once per poll: watcher runs every few seconds
+        devices, unmounted = self._lsblk_data()  # once per poll: watcher runs every few seconds
         try:
             mounted = build_volumes(psutil.disk_partitions(all=True), devices, _usage)
         except OSError:
             mounted = []
         taken = {v.device_name for v in mounted} | {v.id for v in mounted}
-        loose = [v for v in unmounted_from_lsblk(text) if not {v.device_name, v.id} & taken]
+        loose = [v for v in unmounted if v.device_name not in taken and v.id not in taken]
         return mounted + loose
 
     def mount(self, device: str) -> Path:
