@@ -30,7 +30,7 @@ Your somaari.in posts already fill the slots up to 17 Nov, so these start on 24 
 Preview: https://pub.supergrow.ai/public/posts/09bb098a-ebad-40d1-9b19-f9029d88869d ·
 [Edit](https://app.supergrow.ai/write?post_id=7c009873-4f3f-4bb1-967b-220768c647ea&workspace_id=91efcfaf-f26f-4986-861f-9db6b3fca620)
 
-![main-light](images/twitter/1-main-light.png)
+![main-light](images/linkedin/1-main-light.png)
 
 ```
 "Disk full" tells you what happened. It doesn't tell you why.
@@ -60,7 +60,7 @@ Somaari Disk on GitHub (.deb for Debian, Ubuntu and Raspberry Pi OS, plus a Wind
 Preview: https://pub.supergrow.ai/public/posts/ade13fdb-9901-4432-babe-00062b25333e ·
 [Edit](https://app.supergrow.ai/write?post_id=10dbad9e-1d26-414f-a207-18c16b1fbf89&workspace_id=91efcfaf-f26f-4986-861f-9db6b3fca620)
 
-![trash-dialog](images/twitter/3-trash-dialog.png)
+![trash-dialog](images/linkedin/3-trash-dialog.png)
 
 ```
 A disk cleanup tool has one dangerous feature: the delete button.
@@ -83,7 +83,7 @@ If you're building anything that touches someone's files, count the ways it can 
 Preview: https://pub.supergrow.ai/public/posts/56f71c36-97fe-4b80-9748-952218d35ba3 ·
 [Edit](https://app.supergrow.ai/write?post_id=5b8e34a9-1a64-4a34-907e-6234f5f2118e&workspace_id=91efcfaf-f26f-4986-861f-9db6b3fca620)
 
-![file-details](images/twitter/4-file-details.png)
+![file-details](images/linkedin/4-file-details.png)
 
 ```
 Disk usage sounds like simple arithmetic. Add up the file sizes. Done.
@@ -129,7 +129,7 @@ Worth opening the log folder of your own app tonight and reading what it actuall
 Preview: https://pub.supergrow.ai/public/posts/09e712f2-d245-4fab-83a3-d9f7636b6d7a ·
 [Edit](https://app.supergrow.ai/write?post_id=cc6ebb23-8d33-4721-b4db-fd5e02d25c39&workspace_id=91efcfaf-f26f-4986-861f-9db6b3fca620)
 
-![main-dark](images/twitter/2-main-dark.png)
+![main-dark](images/linkedin/2-main-dark.png)
 
 ```
 The Raspberry Pi I build on has about 2 GiB of memory to spare. The first version of my disk scanner used most of it.
