@@ -15,11 +15,12 @@ from collections.abc import Callable
 from pathlib import Path
 
 from ..platform.base import Kind, Listing, Platform
-from .models import Node, ScanProgress, ScanResult, ScanWarning
+from .models import DirNode, Node, ScanProgress, ScanResult, ScanWarning
 from .tree import path_segments
 
 ProgressCallback = Callable[[ScanProgress], None]
 _MAX_CACHED_NAMES = 50_000
+_obj_new = object.__new__
 
 # errno values that mean the device itself is gone, not just one folder.
 _DEVICE_GONE = frozenset(
@@ -136,7 +137,16 @@ class Scanner:
         warnings_append = result.warnings.append
         in_flight = self._workers * 2
         active = 0
-        wait_timeout = self._interval if self._interval > 0 else 0.05
+        interval = self._interval
+        wait_timeout = interval if interval > 0 else 0.05
+        progress = self._progress
+        cross_mounts = self._cross_mounts
+        cancel_is_set = self._cancel.is_set
+        kind_dir = Kind.DIR
+        kind_link = Kind.LINK
+        new = _obj_new
+        node_cls = Node
+        dir_cls = DirNode
 
         def worker() -> None:
             scandir = self._platform.scandir
@@ -163,7 +173,7 @@ class Scanner:
                 while todo and active < in_flight:
                     work_put(todo_pop())
                     active += 1
-                if self._cancel.is_set():
+                if cancel_is_set():
                     result.cancelled = True
                     break
                 if result.volume_lost:
@@ -206,7 +216,8 @@ class Scanner:
                     children_append = children.append
                     added = added_on_disk = 0
                     for e in listing.entries:
-                        if e.kind is Kind.LINK:
+                        kind = e.kind
+                        if kind is kind_link:
                             result.links_skipped += 1
                             continue
                         if cache_names:
@@ -215,13 +226,19 @@ class Scanner:
                                 cache_names = False
                         else:
                             name = names_get(e.name, e.name)
-                        if e.kind is Kind.DIR:
-                            child = Node(name, True, 0, e.size_on_disk, e.mtime, node)
+                        if kind is kind_dir:
+                            child = new(dir_cls)
+                            child.children = []
+                            child.name = name
+                            child.size = 0
+                            child.size_on_disk = e.size_on_disk
+                            child.mtime = e.mtime
+                            child.parent = node
                             result.dirs += 1
                             other_fs = (
                                 root_dev is not None and e.dev is not None and e.dev != root_dev
                             )
-                            if other_fs and not self._cross_mounts:
+                            if other_fs and not cross_mounts:
                                 child.size_on_disk = 0
                                 warnings_append(
                                     ScanWarning("other_filesystem", path_segments(child))
@@ -238,7 +255,12 @@ class Scanner:
                                     result.hardlinks_deduped += 1
                                 else:
                                     seen_ids.add(key)
-                            child = Node(name, False, size, on_disk, e.mtime, node)
+                            child = new(node_cls)
+                            child.name = name
+                            child.size = size
+                            child.size_on_disk = on_disk
+                            child.mtime = e.mtime
+                            child.parent = node
                             result.files += 1
                             total += size
                             added += size
@@ -248,16 +270,16 @@ class Scanner:
                     while todo and active < in_flight:
                         work_put(todo_pop())
                         active += 1
-                    if self._progress and self._interval <= 0:
+                    if progress and interval <= 0:
                         self._report(result, total, time.monotonic() - start)
-                        if self._cancel.is_set():
+                        if cancel_is_set():
                             result.cancelled = True
                             break
                 if result.cancelled or result.volume_lost:
                     break
-                if self._progress and self._interval > 0:
+                if progress and interval > 0:
                     now = time.monotonic()
-                    if now - last_report >= self._interval:
+                    if now - last_report >= interval:
                         last_report = now
                         self._report(result, total, now - start)
         finally:

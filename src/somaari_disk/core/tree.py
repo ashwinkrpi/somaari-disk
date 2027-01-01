@@ -73,6 +73,8 @@ def sorted_children(
 def display_name(name: str) -> str:
     """Name safe to print or encode as UTF-8. Bytes that are not valid UTF-8 (kept by the OS
     as lone surrogates) become U+FFFD; valid names come back unchanged."""
+    if name.isascii():
+        return name
     try:
         name.encode("utf-8")
         return name

@@ -433,9 +433,22 @@ class Api:
         return crumbs
 
     @staticmethod
-    def _node_dict(node: Node, by: str = "size", segs: tuple[str, ...] | None = None) -> dict:
+    def _node_dict(
+        node: Node,
+        by: str = "size",
+        segs: tuple[str, ...] | None = None,
+        parent_val: int | None = None,
+    ) -> dict:
         parent = node.parent
         resolved = path_segments(node) if segs is None else segs
+        if parent is None:
+            share = 1.0
+        elif by == "size_on_disk":
+            pv = parent.size_on_disk if parent_val is None else parent_val
+            share = _share(node.size_on_disk, pv)
+        else:
+            pv = parent.size if parent_val is None else parent_val
+            share = _share(node.size, pv)
         return {
             "name": node.name,
             "segments": list(resolved),
@@ -444,7 +457,7 @@ class Api:
             "size_on_disk": node.size_on_disk,
             "mtime": node.mtime,
             "child_count": node.child_count,
-            "share_parent": _share(getattr(node, by), getattr(parent, by)) if parent else 1.0,
+            "share_parent": share,
         }
 
     def _clear_warnings(self) -> None:
@@ -479,9 +492,10 @@ class Api:
         by: str,
         problems: dict[tuple[str, ...], str],
         segs: tuple[str, ...] | None = None,
+        parent_val: int | None = None,
     ) -> dict:
         resolved = path_segments(node) if segs is None else segs
-        d = self._node_dict(node, by, resolved)
+        d = self._node_dict(node, by, resolved, parent_val)
         d["problem"] = problems.get(resolved) if problems else None
         return d
 
@@ -501,13 +515,16 @@ class Api:
             top, rest = sorted_children(node, limit, sort, by)
             problems = self._problems(result)
             parent_segs = path_segments(node)
+            parent_val = node.size_on_disk if on_disk else node.size
             return {
                 "ok": True,
                 "partial": result is not self._result,
                 "node": self._flagged(node, by, problems, parent_segs),
                 "breadcrumb": self._breadcrumb(result, parent_segs),
                 "is_root": node.parent is None,
-                "children": [self._flagged(c, by, problems, (*parent_segs, c.name)) for c in top],
+                "children": [
+                    self._flagged(c, by, problems, (*parent_segs, c.name), parent_val) for c in top
+                ],
                 "rest": None
                 if rest is None
                 else {"count": rest.count, "size": rest.size, "size_on_disk": rest.size_on_disk},

@@ -379,7 +379,9 @@ class LinuxPlatform(LocalPlatform):
             mounted = build_volumes(psutil.disk_partitions(all=True), devices, _usage)
         except OSError:
             mounted = []
-        taken = {v.device_name for v in mounted} | {v.id for v in mounted}
+        if not unmounted:
+            return mounted
+        taken = {x for v in mounted for x in (v.device_name, v.id)}
         loose = [v for v in unmounted if v.device_name not in taken and v.id not in taken]
         return mounted + loose
 

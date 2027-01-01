@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import NamedTuple, TypeVar
 
 from .base import EntryInfo, Listing, Permissions, Volume
-from .local import LocalPlatform, _info
+from .local import _S_IFMT, _S_IFREG, LocalPlatform, _info
 
 log = logging.getLogger(__name__)
 
@@ -378,7 +378,7 @@ class WindowsPlatform(LocalPlatform):
         return self._clusters[anchor]
 
     def _entry(self, name: str, full: str, s: os.stat_result, cluster: int) -> EntryInfo:
-        if not st.S_ISREG(s.st_mode):
+        if (s.st_mode & _S_IFMT) != _S_IFREG:
             return _info(name, s, 0)
         if not (s.st_ino and s.st_nlink):  # scandir's cached stat: no file index, links, serial
             s = os.lstat(full)
@@ -393,14 +393,17 @@ class WindowsPlatform(LocalPlatform):
 
     def scandir(self, path: Path) -> Listing:
         listing = Listing()
+        append_entry = listing.entries.append
+        append_err = listing.errors.append
+        entry_fn = self._entry
         cluster = self._cluster(path)
         with os.scandir(long_path(path)) as it:
             for entry in it:
                 try:
                     s = entry.stat(follow_symlinks=False)
-                    listing.entries.append(self._entry(entry.name, entry.path, s, cluster))
+                    append_entry(entry_fn(entry.name, entry.path, s, cluster))
                 except OSError as e:
-                    listing.errors.append((entry.name, e))
+                    append_err((entry.name, e))
         return listing
 
     def created(self, path: Path) -> int | None:
