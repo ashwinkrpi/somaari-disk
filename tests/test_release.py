@@ -227,4 +227,4 @@ def test_release_workflow_reads_the_single_version_source():
     # pyproject.toml has no version (dynamic); reading it there gave the installer an empty one
     wf = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     assert "['project']['version']" not in wf
-    assert wf.count("ship.read_version(pathlib.Path('.'))") == 2
+    assert wf.count("ship.read_version(pathlib.Path('.'))") == 3

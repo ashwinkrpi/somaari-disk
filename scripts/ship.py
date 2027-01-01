@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Push with a version bump: every push gets the next patch version (0.1.0 -> 0.1.1).
 
-    scripts/ship.py                  # bump patch, commit "Version X.Y.Z", push
+    scripts/ship.py                  # bump patch, commit "Version X.Y.Z", push, build local .deb
     scripts/ship.py minor            # 0.1.4 -> 0.2.0, then push
     scripts/ship.py major            # 0.2.3 -> 1.0.0, then push
     scripts/ship.py 2.0.0            # set an exact version, then push
     scripts/ship.py major --no-push  # bump and commit only
+    scripts/ship.py --no-build       # skip building the local .deb after push
     scripts/ship.py --release        # bump, push, then tag vX.Y.Z and push the tag
     scripts/ship.py --dry-run        # show what would happen
 
@@ -22,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -91,16 +93,43 @@ def git(root: Path, *args: str, check: bool = True) -> str:
     return res.stdout.strip() if res.returncode == 0 else ""
 
 
+def _deb_builder(root: Path) -> Path | None:
+    """Path to packaging/linux/build_deb.py when this machine can build a .deb, else None."""
+    script = root / "packaging" / "linux" / "build_deb.py"
+    if sys.platform == "linux" and script.is_file() and shutil.which("dpkg-deb"):
+        return script
+    return None
+
+
+def _build_deb(root: Path, script: Path, version: str) -> str:
+    """Run build_deb.py with the repo venv (if present) and return its output line."""
+    venv_py = root / ".venv" / "bin" / "python"
+    python = str(venv_py) if venv_py.is_file() else sys.executable
+    res = subprocess.run(  # noqa: S603 - repo build script
+        [python, str(script)],
+        cwd=root,
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        detail = res.stderr.strip() or res.stdout.strip()
+        raise ShipError(f"pushed version {version}, but local .deb build failed:\n{detail}")
+    lines = res.stdout.strip().splitlines()
+    return lines[-1] if lines else f"dist/somaari-disk_{version}_all.deb"
+
+
 def ship(
     root: Path,
     part: str = "patch",
     push: bool = True,
     dry_run: bool = False,
     release: bool = False,
+    build: bool = True,
 ) -> str:
     """Bump (unless an unpushed bump commit is already on top), commit, push, tag if `release`.
 
-    Returns a summary.
+    On Linux, also builds the local .deb via packaging/linux/build_deb.py after pushing unless
+    `build=False`. Returns a summary.
     """
     if release and not push:
         raise ShipError("--release needs a push: drop --no-push")
@@ -125,6 +154,7 @@ def ship(
     tag = f"v{new}"
     if release and git(root, "tag", "--list", tag):
         raise ShipError(f"tag {tag} already exists")
+    builder = _deb_builder(root) if (push and build and not tag_only) else None
     steps = []
     if not tag_only:
         steps.append(
@@ -136,6 +166,8 @@ def ship(
             )
     if release:
         steps.append(f"tag {tag} and push the tag")
+    if builder is not None:
+        steps.append("build local .deb")
     if dry_run:
         return "Would " + ", then ".join(steps) + "."
     if not reuse and not tag_only:
@@ -146,11 +178,17 @@ def ship(
     if release:
         git(root, "tag", "-a", tag, "-m", tag)
         git(root, "push", "origin", tag)
-        return (
+    built = _build_deb(root, builder, new) if builder is not None else None
+    if release:
+        summary = (
             f"Pushed version {new} on {branch} and tag {tag}. When the Release build finishes,"
             f" check the draft and publish it: gh release edit {tag} --draft=false"
         )
-    return ("Pushed" if push else "Committed") + f" version {new} on {branch} (no tag)."
+    else:
+        summary = ("Pushed" if push else "Committed") + f" version {new} on {branch} (no tag)."
+    if built is not None:
+        summary += f" Built {built}."
+    return summary
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -160,6 +198,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--no-push", action="store_true", help="bump and commit only")
     parser.add_argument(
+        "--no-build", action="store_true", help="skip building the local .deb after pushing"
+    )
+    parser.add_argument(
         "--release", action="store_true", help="also tag vX.Y.Z and push the tag (release build)"
     )
     parser.add_argument(
@@ -167,7 +208,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     try:
-        print(ship(ROOT, args.part, not args.no_push, args.dry_run, args.release))
+        msg = ship(ROOT, args.part, not args.no_push, args.dry_run, args.release, not args.no_build)
+        print(msg)
     except ShipError as e:
         print(f"ship: {e}", file=sys.stderr)
         return 1

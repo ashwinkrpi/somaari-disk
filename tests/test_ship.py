@@ -241,3 +241,31 @@ def test_dry_run_changes_nothing(repo):
 
 def test_this_repo_versions_agree():
     assert ship.read_version(ROOT)  # __init__.py is the only version source
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux .deb builder")
+def test_local_deb_build_after_push(repo):
+    if not shutil.which("dpkg-deb"):
+        pytest.skip("dpkg-deb not installed")
+    builder = repo / "packaging" / "linux" / "build_deb.py"
+    builder.parent.mkdir(parents=True)
+    marker = repo / "built.txt"
+    builder.write_text(
+        f'from pathlib import Path\nPath("{marker}").write_text("ok")\nprint("dist/demo.deb")\n'
+    )
+    git(repo, "add", "packaging/linux/build_deb.py")
+    git(repo, "commit", "-qm", "add deb builder")
+
+    dry = run_ship(repo, "--dry-run")
+    assert dry.returncode == 0 and "build local .deb" in dry.stdout
+    assert not marker.exists()
+
+    skip = run_ship(repo, "--no-build")
+    assert skip.returncode == 0 and "Built" not in skip.stdout
+    assert not marker.exists()
+
+    work_commit(repo, "next.txt")
+    res = run_ship(repo)
+    assert res.returncode == 0, res.stderr
+    assert "Built dist/demo.deb." in res.stdout
+    assert marker.read_text() == "ok"

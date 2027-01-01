@@ -1,6 +1,7 @@
 name: Release
-# Push to main: build everything as run artifacts (Actions > run > Artifacts, kept 90 days).
-# Push a tag vX.Y.Z (matching __version__ in src/somaari_disk/__init__.py): also make a DRAFT release; publish by hand.
+# Push to main: build everything, upload run artifacts (kept 90 days), and make a DRAFT release if
+# v<__version__> does not exist yet; publish by hand.
+# Push a tag vX.Y.Z (matching __version__ in src/somaari_disk/__init__.py): same, using the tag name.
 on:
   push:
     branches: [main]
@@ -125,11 +126,25 @@ jobs:
 
   release:
     needs: [python, deb-smoke, windows]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Release tag
+        id: tag
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "name=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+          else
+            version=$(python -c "import pathlib,sys;sys.path.insert(0,'scripts');import ship;print(ship.read_version(pathlib.Path('.')))")
+            echo "name=v$version" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/download-artifact@v7
         with:
           path: out
@@ -140,4 +155,10 @@ jobs:
       - name: Draft release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" out/* --repo "$GITHUB_REPOSITORY" --draft --generate-notes --title "$GITHUB_REF_NAME"
+          TAG_NAME: ${{ steps.tag.outputs.name }}
+        run: |
+          if gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG_NAME already exists; skipping."
+            exit 0
+          fi
+          gh release create "$TAG_NAME" out/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --generate-notes --title "$TAG_NAME"
